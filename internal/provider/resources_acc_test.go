@@ -1,8 +1,11 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"testing"
@@ -432,4 +435,163 @@ func TestAccExample(t *testing.T) {
 			ExpectNonEmptyPlan: true,
 		}},
 	})
+}
+
+func TestAccHubAccess(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("requires OpenTofu and ui-hub")
+	}
+	var h sandbox
+	if err := h.start("ui-hub"); err != nil {
+		t.Fatal(err)
+	}
+	defer h.stop()
+	token, err := h.token("token", map[string]any{"roles": []string{"admin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvHubEndpoint, h.URL)
+	t.Setenv(EnvHubToken, token)
+	hub, err := client.New(h.URL, token, "acceptance-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const account = "excubio_hub_service_account.bot"
+	checkClosed := func(state *terraform.State) error {
+		raw, err := json.Marshal(state)
+		if err != nil || bytes.Contains(raw, []byte("exk_")) {
+			return fmt.Errorf("expected state without Hub credentials")
+		}
+		id := state.RootModule().Resources[account].Primary.ID
+		for _, revoked := range []string{"false", "true"} {
+			var page struct{ Items []client.ServiceAccountToken }
+			query := url.Values{"user": {id}, "revoked": {revoked}}
+			if err := hub.Get(ctx, "/api/v1/tokens", query, &page); err != nil {
+				return err
+			}
+			if (len(page.Items) > 0) != (revoked == "true") {
+				return fmt.Errorf("expected only revoked tokens for the test account (revoked=%s)", revoked)
+			}
+		}
+		return nil
+	}
+	const binding = "excubio_hub_role_binding.annotate"
+	const managedToken = "excubio_hub_service_account_token.persistent"
+	const config = `
+resource "excubio_hub_service_account" "bot" { display_name = "Annotator" }
+resource "excubio_hub_role_binding" "annotate" {
+  user_id = excubio_hub_service_account.bot.id
+  role = %q
+  scope_team = "ops"
+  %s
+}
+resource "excubio_hub_role_binding" "review" {
+  idp_group = "reviewers"
+  role = "approver"
+}`
+	managedCfg := func(ver string) string {
+		return fmt.Sprintf(config, "responder", "") + fmt.Sprintf(`
+resource "excubio_hub_service_account_token" "persistent" {
+  service_account_id = excubio_hub_service_account.bot.id
+  name               = "persistent annotator"
+  roles              = ["responder"]
+  token_version      = %q
+  depends_on         = [excubio_hub_role_binding.annotate]
+}`, ver)
+	}
+	var firstTokenID string
+	checkActiveToken := func(state *terraform.State) error {
+		rs := state.RootModule().Resources[managedToken]
+		if rs == nil || rs.Primary.ID == "" || rs.Primary.Attributes["token"] == "" {
+			return fmt.Errorf("expected persistent token value in state")
+		}
+		if firstTokenID == "" {
+			firstTokenID = rs.Primary.ID
+		}
+		c, err := client.New(h.URL, rs.Primary.Attributes["token"], "acceptance-test-sa")
+		if err != nil {
+			return err
+		}
+		var page struct{ Items []any }
+		return c.Get(ctx, "/api/v1/alerts", url.Values{"limit": {"1"}}, &page)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			// The account ID defers Open until apply. Without a dependent
+			// resource OpenTofu prunes the token even with its postcondition.
+			{Config: fmt.Sprintf(config, "responder", "depends_on = [ephemeral.excubio_hub_service_account_token.bot]") + `
+ephemeral "excubio_hub_service_account_token" "bot" {
+  service_account_id = excubio_hub_service_account.bot.id
+  name               = "test metrics"
+  scopes             = ["metrics"]
+  token_version      = "1"
+
+  lifecycle {
+    postcondition {
+      condition     = length(self.token) > 0
+      error_message = "Expected a one-time token."
+    }
+  }
+}`, Check: resource.ComposeTestCheckFunc(
+				resource.TestCheckResourceAttrSet(account, "created_at"),
+				checkClosed,
+				resource.TestCheckResourceAttrPair(binding, "user_id", account, "id"),
+				resource.TestCheckResourceAttr(binding, "state", "active"),
+				resource.TestCheckResourceAttr("excubio_hub_role_binding.review", "state", "pending"),
+			)},
+			{ResourceName: account, ImportState: true, ImportStateVerify: true},
+			{ResourceName: binding, ImportState: true, ImportStateVerify: true},
+			// Persistent managed token stays usable after apply, rotates on token_version,
+			// and recreates if revoked outside OpenTofu.
+			{Config: managedCfg("1"), Check: resource.ComposeTestCheckFunc(
+				resource.TestCheckResourceAttrSet(managedToken, "id"),
+				resource.TestCheckResourceAttrSet(managedToken, "created_at"),
+				checkActiveToken,
+			)},
+			{
+				Config:           managedCfg("2"),
+				ConfigPlanChecks: expect(managedToken, plancheck.ResourceActionDestroyBeforeCreate),
+				Check: resource.ComposeTestCheckFunc(
+					checkActiveToken,
+					func(state *terraform.State) error {
+						newID := state.RootModule().Resources[managedToken].Primary.ID
+						if newID == firstTokenID {
+							return fmt.Errorf("expected rotation to mint a new token ID")
+						}
+						saID := state.RootModule().Resources[account].Primary.ID
+						if _, err := hub.GetServiceAccountToken(ctx, saID, firstTokenID); !client.NotFound(err) {
+							return fmt.Errorf("expected previous token %s to be revoked, got %v", firstTokenID, err)
+						}
+						firstTokenID = newID
+						return nil
+					},
+				),
+			},
+			{
+				PreConfig: func() {
+					if err := hub.RevokeServiceAccountToken(ctx, firstTokenID); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:           managedCfg("2"),
+				ConfigPlanChecks: expect(managedToken, plancheck.ResourceActionCreate),
+				Check:            checkActiveToken,
+			},
+			{
+				ResourceName: managedToken,
+				ImportState:  true,
+				ImportStateIdFunc: func(state *terraform.State) (string, error) {
+					return state.RootModule().Resources[account].Primary.ID + "/" + state.RootModule().Resources[managedToken].Primary.ID, nil
+				},
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"token", "token_version"},
+			},
+			{Config: fmt.Sprintf(config, "viewer", ""), ConfigPlanChecks: expect(binding, plancheck.ResourceActionDestroyBeforeCreate)},
+		},
+	})
+	var failures []string
+	if err := getJSON(h.Control+"/conformance", &failures); err != nil || len(failures) != 0 {
+		t.Fatalf("Hub OpenAPI conformance: %v %v", err, failures)
+	}
 }

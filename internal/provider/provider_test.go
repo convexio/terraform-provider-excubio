@@ -12,6 +12,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 )
 
+const tokenType = "excubio_hub_service_account_token"
+
 // The schemas are valid as the framework checks them at plan time.
 func TestSchemasAreValid(t *testing.T) {
 	server, err := factories["excubio"]()
@@ -25,7 +27,10 @@ func TestSchemasAreValid(t *testing.T) {
 	for _, d := range resp.Diagnostics {
 		t.Errorf("%s: %s", d.Summary, d.Detail)
 	}
-	if len(resp.ResourceSchemas) != 4 || len(resp.DataSourceSchemas) != 2 {
+	if len(resp.EphemeralResourceSchemas) != 1 || resp.EphemeralResourceSchemas[tokenType] == nil || resp.ResourceSchemas[tokenType] == nil {
+		t.Errorf("expected %s in both ephemeral and managed resources", tokenType)
+	}
+	if len(resp.ResourceSchemas) != 7 || len(resp.DataSourceSchemas) != 2 {
 		t.Errorf("%d resources, %d data sources", len(resp.ResourceSchemas), len(resp.DataSourceSchemas))
 	}
 }
@@ -53,10 +58,13 @@ func TestEveryAttributeIsDocumented(t *testing.T) {
 	for name, s := range resp.ResourceSchemas {
 		check("resources/"+strings.TrimPrefix(name, "excubio_")+".md", s)
 	}
+	for name, s := range resp.EphemeralResourceSchemas {
+		check("ephemeral-resources/"+strings.TrimPrefix(name, "excubio_")+".md", s)
+	}
 	for name, s := range resp.DataSourceSchemas {
 		check("data-sources/"+strings.TrimPrefix(name, "excubio_")+".md", s)
 	}
-	check("index.md", resp.Provider, EnvEndpoint, EnvToken)
+	check("index.md", resp.Provider, EnvEndpoint, EnvToken, EnvHubEndpoint, EnvHubToken)
 }
 
 // namesOf lists the names of attributes and of their nested attributes.
@@ -120,6 +128,42 @@ func TestHelpers(t *testing.T) {
 			if re.MatchString(v) != ok {
 				t.Errorf("%s on %q", re, v)
 			}
+		}
+	}
+}
+
+func TestHubAccessConfiguration(t *testing.T) {
+	for _, key := range []string{EnvEndpoint, EnvToken, EnvHubEndpoint, EnvHubToken, EnvCACert} {
+		t.Setenv(key, "")
+	}
+	for config, valid := range map[string]bool{
+		`{"endpoint":"https://cloud.example","token":"exk_cloud"}`:     true,
+		`{"hub_endpoint":"https://hub.example","hub_token":"exk_hub"}`: true,
+		`{"hub_endpoint":"https://hub.example","token":"exk_cloud"}`:   false,
+		`{"endpoint":"https://cloud.example","hub_token":"exk_hub"}`:   false,
+	} {
+		server, _ := factories["excubio"]()
+		resp, err := server.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: &tfprotov6.DynamicValue{JSON: []byte(config)}})
+		if err != nil || (len(resp.Diagnostics) == 0) != valid {
+			t.Errorf("expected valid=%t, got %v %v", valid, resp.Diagnostics, err)
+		}
+	}
+}
+
+func TestHubRoleBindingValidation(t *testing.T) {
+	server, _ := factories["excubio"]()
+	for config, valid := range map[string]bool{
+		`{"idp_group":"reviewers","role":"approver","scope_team":"ops"}`:     true,
+		`{"user_id":"00000000-0000-0000-0000-000000000001","role":"viewer"}`: true,
+		`{"role":"viewer"}`: false,
+		`{"idp_group":"ops","user_id":"00000000-0000-0000-0000-000000000001","role":"viewer"}`: false,
+		`{"idp_group":"ops","role":"secret-admin","scope_team":"ops"}`:                         false,
+		`{"user_id":"invalid","role":"viewer"}`:                                                false,
+		`{"idp_group":"ops","role":"unknown"}`:                                                 false,
+	} {
+		resp, err := server.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{TypeName: "excubio_hub_role_binding", Config: &tfprotov6.DynamicValue{JSON: []byte(config)}})
+		if err != nil || (len(resp.Diagnostics) == 0) != valid {
+			t.Errorf("%s: %v %v", config, resp.Diagnostics, err)
 		}
 	}
 }

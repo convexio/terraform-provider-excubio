@@ -1,6 +1,4 @@
-// Package client calls the Excubio cloud API (docs/api/cloud.yaml in the
-// Excubio repository) with an API token: the tenant's teams, members,
-// rotations, hubs, people and settings.
+// Package client calls the Excubio Cloud and Hub APIs with a bearer token.
 package client
 
 import (
@@ -23,7 +21,7 @@ import (
 	"time"
 )
 
-// Client is a tenant's API: its URL and an API token (exk_…).
+// Client is one API: its URL and an API token (exk_…).
 type Client struct {
 	base      *url.URL
 	token     string
@@ -48,13 +46,13 @@ func New(endpoint, token, userAgent string) (*Client, error) {
 func NewWithCA(endpoint, token, userAgent, caCertFile string) (*Client, error) {
 	u, err := url.Parse(strings.TrimRight(endpoint, "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, fmt.Errorf("endpoint %q is not an http(s) URL of the tenant", endpoint)
+		return nil, errors.New("endpoint must be an http(s) URL")
 	}
 	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("endpoint %q has a path, query or fragment; the tenant's URL is its scheme and host", endpoint)
+		return nil, errors.New("endpoint must contain only the scheme and host")
 	}
 	if !strings.HasPrefix(token, "exk_") {
-		return nil, errors.New("the token is not an API token of the cloud (exk_…)")
+		return nil, errors.New("expected an Excubio API token (exk_…)")
 	}
 	transport, err := TransportWithCA(caCertFile)
 	if err != nil {
@@ -144,7 +142,7 @@ func (e *Error) Error() string {
 // (the Problem schema's x-enumDescriptions).
 var hints = map[string]string{
 	"auth.unauthenticated":      "the token is unknown, revoked or expired, or belongs to another tenant",
-	"auth.forbidden":            "the token's person lacks the role, or the token has scopes; the operations need a person's token without scopes (docs/index.md)",
+	"auth.forbidden":            "check the token's roles and scopes for this operation (docs/index.md)",
 	"tenant.suspended":          "the tenant is suspended; management writes are refused",
 	"tenant.limit_exceeded":     "the tenant's licence allows no more of these",
 	"request.duplicate":         "the slug or name is taken (a decommissioned hub keeps its name)",
@@ -180,6 +178,14 @@ func newKey() string {
 // after a lost answer gets the first answer and changes nothing twice.
 // 429, 503, idempotency.in_progress and failed connections are retried.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, headers map[string]string, in, out any) (*Response, error) {
+	key := ""
+	if method != http.MethodGet {
+		key = newKey()
+	}
+	return c.do(ctx, method, path, query, headers, in, out, key)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, headers map[string]string, in, out any, key string) (*Response, error) {
 	var body []byte
 	if in != nil {
 		var err error
@@ -190,10 +196,6 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	target := c.base.String() + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
-	}
-	key := ""
-	if method != http.MethodGet {
-		key = newKey()
 	}
 	wait := c.Backoff
 	for attempt := 1; ; attempt++ {
@@ -245,7 +247,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			}
 			return r, nil
 		}
-		if !retry || attempt >= c.Attempts {
+		if !retry || attempt >= c.Attempts || (method == http.MethodPost && key == "") {
 			if _, ok := err.(*Error); !ok {
 				err = fmt.Errorf("%s %s: %w", method, path, err)
 			}

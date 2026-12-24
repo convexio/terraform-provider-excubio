@@ -1,7 +1,7 @@
 ---
 page_title: "Provider: Excubio"
 description: |-
-  A tenant's teams, members, rotations and hubs in the Excubio cloud.
+  Cloud tenant configuration and Hub access management.
 ---
 
 # Excubio Provider
@@ -12,6 +12,14 @@ people and the tenant as data sources. It takes a tenant from nothing to
 "hub enrolled and someone on call" without the cloud UI
 ([examples/tenant](../examples/tenant/main.tf)).
 
+## Boundary
+
+The provider also manages [service accounts](resources/hub_service_account.md),
+[role bindings](resources/hub_role_binding.md) and persistent
+[service-account tokens](resources/hub_service_account_token.md) on a Hub. Its
+[ephemeral token](ephemeral-resources/hub_service_account_token.md)
+gives a service account temporary access during a plan or apply and revokes it
+on Close.
 A hub's own spec (sources, routing, webhooks, secrets) is not the
 provider's: it changes through the hub's change sets and `excubio`,
 under the hub's approvals. People are not created either: they come from
@@ -38,7 +46,13 @@ provider "excubio" {
 
 ## Authentication
 
-The provider calls the API with a service-account token of the cloud
+Configure either API or both. Hub resources use the Hub management URL
+and a Hub-wide `admin` API token. Supply the token through a secret store.
+The admin token can issue temporary tokens for service accounts. Pass
+the result directly to a write-only argument. Close revokes it even if
+the consumer keeps a copy. Cloud credentials never authorize a Hub request.
+
+The provider calls the Cloud API with a service-account token of the cloud
 (`exk_…`) with the scope `config`: it reaches the teams, their members,
 rotations and hubs, and reads people, the tenant's settings and its
 numbers, and nothing else (no tokens, tenant roles, support access, audit
@@ -56,9 +70,10 @@ scopes and their limits are in the Excubio repository's
 
 ## Behaviour
 
-- Every write carries an `Idempotency-Key`, so a retry after a lost answer
-  changes nothing twice; `429`, `503` and `idempotency.in_progress` are
-  retried.
+- Managed resource writes carry an `Idempotency-Key` across retries on
+  `429`, `503` and `idempotency.in_progress`. Ephemeral token creation
+  omits the key to keep the value out of the Hub response cache. The
+  provider never retries that request automatically.
 - A refused request fails with the API's problem code, its detail and
   the request's id, which finds it in the cloud's log.
 - Reads detect changes made elsewhere: an object deleted in the cloud is
@@ -72,4 +87,6 @@ scopes and their limits are in the Excubio repository's
 
 - `endpoint` (String) The tenant's URL, `https://<tenant>.<cloud host>`; default `EXCUBIO_ENDPOINT`.
 - `token` (String, Sensitive) The API token; default `EXCUBIO_TOKEN`.
+- `hub_endpoint` (String) Hub management URL. Defaults to `EXCUBIO_HUB_ENDPOINT`.
+- `hub_token` (String, Sensitive) Hub admin API token. Defaults to `EXCUBIO_HUB_TOKEN`.
 - `ca_cert_file` (String) Optional path to a PEM CA certificate bundle appended to system roots for self-hosted deployments; default `EXCUBIO_CA_CERT`.

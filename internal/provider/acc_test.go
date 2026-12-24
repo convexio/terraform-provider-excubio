@@ -99,21 +99,45 @@ func startCloud() error {
 		acc.client = c
 		return err
 	}
+	var h sandbox
+	if err := h.start("ui-cloud"); err != nil {
+		return err
+	}
+	acc.stop = h.stop
+	acc.control = h.Control
+	acc.people = [2]string{"manager-1@example.com", "responder-1@example.com"}
+	token, err := h.token("value", map[string]any{"service_account": true, "scopes": []string{"config"}})
+	if err != nil {
+		acc.stop()
+		return err
+	}
+	_ = os.Setenv(EnvEndpoint, h.URL)
+	_ = os.Setenv(EnvToken, token)
+	acc.client, err = client.New(h.URL, token, "acceptance-test")
+	return err
+}
+
+type sandbox struct {
+	URL, Control string
+	stop         func()
+}
+
+func (h *sandbox) start(name string) error {
 	root, err := filepath.Abs("../../../..")
 	if err != nil {
 		return err
 	}
-	bin := filepath.Join(root, "target", "debug", "ui-cloud")
+	bin := filepath.Join(root, "target", "debug", name)
 	if d := os.Getenv("CARGO_TARGET_DIR"); d != "" {
-		bin = filepath.Join(d, "debug", "ui-cloud")
+		bin = filepath.Join(d, "debug", name)
 	}
 	if d := os.Getenv("EXCUBIO_UI_BIN_DIR"); d != "" {
-		bin = filepath.Join(root, d, "ui-cloud")
+		bin = filepath.Join(root, d, name)
 	} else if os.Getenv("EXCUBIO_UI_SKIP_BUILD") == "" {
-		build := exec.Command("cargo", "build", "-p", "ex-e2e", "--bin", "ui-cloud")
+		build := exec.Command("cargo", "build", "-p", "ex-e2e", "--bin", name)
 		build.Dir, build.Stdout, build.Stderr = root, os.Stderr, os.Stderr
 		if err := build.Run(); err != nil {
-			return fmt.Errorf("building ui-cloud: %w", err)
+			return fmt.Errorf("building %s: %w", name, err)
 		}
 	}
 	cmd := exec.Command(bin)
@@ -129,7 +153,7 @@ func startCloud() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	acc.stop = func() {
+	h.stop = func() {
 		_ = stdin.Close()
 		done := make(chan struct{})
 		go func() { _ = cmd.Wait(); close(done) }()
@@ -148,43 +172,26 @@ func startCloud() error {
 		close(line)
 		_, _ = io.Copy(io.Discard, stdout)
 	}()
-	var h struct {
-		URL     string `json:"url"`
-		Control string `json:"control"`
-	}
 	select {
 	case l, ok := <-line:
 		if !ok {
-			acc.stop()
-			return fmt.Errorf("ui-cloud exited before it started")
+			h.stop()
+			return fmt.Errorf("%s exited before it started", name)
 		}
-		if err := json.Unmarshal([]byte(l), &h); err != nil {
-			acc.stop()
-			return fmt.Errorf("ui-cloud's line %q: %w", l, err)
+		if err := json.Unmarshal([]byte(l), h); err != nil {
+			h.stop()
+			return fmt.Errorf("reading %s startup: %w", name, err)
 		}
 	case <-time.After(180 * time.Second):
-		acc.stop()
-		return fmt.Errorf("ui-cloud did not start within 180 s")
+		h.stop()
+		return fmt.Errorf("%s did not start within 180 s", name)
 	}
-	acc.control = h.Control
-	acc.people = [2]string{"manager-1@example.com", "responder-1@example.com"}
-	token, err := configToken(h.URL, h.Control)
-	if err != nil {
-		acc.stop()
-		return err
-	}
-	_ = os.Setenv(EnvEndpoint, h.URL)
-	_ = os.Setenv(EnvToken, token)
-	acc.client, err = client.New(h.URL, token, "acceptance-test")
-	return err
+	return nil
 }
 
-// configToken signs admin-1 in through the harness and makes a
-// service-account token with the scope config, as an operations
-// repository's run uses: the tests prove the scope reaches every resource
-// and data source.
-func configToken(url, control string) (string, error) {
-	resp, err := http.Post(control+"/session", "application/json", strings.NewReader(`{"subject":"admin-1"}`))
+// Sign in as admin-1 and issue a token for the selected API.
+func (h *sandbox) token(field string, request map[string]any) (string, error) {
+	resp, err := http.Post(h.Control+"/session", "application/json", strings.NewReader(`{"subject":"admin-1"}`))
 	if err != nil {
 		return "", err
 	}
@@ -196,11 +203,10 @@ func configToken(url, control string) (string, error) {
 	}
 	// The cloud's tenant host is under .localhost; the client's transport
 	// reaches it on the loopback address.
-	body, _ := json.Marshal(map[string]any{
-		"name": "acceptance tests", "service_account": true, "scopes": []string{"config"},
-		"expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
-	})
-	req, err := http.NewRequest(http.MethodPost, url+"/api/v1/tokens", strings.NewReader(string(body)))
+	request["name"] = "acceptance tests"
+	request["expires_at"] = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	body, _ := json.Marshal(request)
+	req, err := http.NewRequest(http.MethodPost, h.URL+"/api/v1/tokens", strings.NewReader(string(body)))
 	if err != nil {
 		return "", err
 	}
@@ -212,13 +218,17 @@ func configToken(url, control string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	var out struct {
-		Value string `json:"value"`
+	// Cloud returns the credential in value and token metadata in token.
+	// Hub returns the credential in token.
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", fmt.Errorf("creating the test token: %d %w", resp.StatusCode, err)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Value == "" {
-		return "", fmt.Errorf("creating the config token: %d %v", resp.StatusCode, err)
+	token, _ := out[field].(string)
+	if resp.StatusCode != http.StatusCreated || token == "" {
+		return "", fmt.Errorf("creating the test token: %d, expected %s", resp.StatusCode, field)
 	}
-	return out.Value, nil
+	return token, nil
 }
 
 func preCheck(t *testing.T) {

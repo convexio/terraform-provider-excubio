@@ -158,3 +158,20 @@ func TestNewWithCARejectsMissingOrInvalidPEM(t *testing.T) {
 		t.Fatal("expected error for invalid PEM ca_cert_file")
 	}
 }
+
+func TestServiceAccountImportRejectsOtherUserKinds(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kind := strings.TrimPrefix(r.URL.Path, "/api/v1/users/")
+		_ = json.NewEncoder(w).Encode(map[string]string{"kind": kind})
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, "exk_test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"service", "oidc", "local", "unknown"} {
+		if _, err := c.GetServiceAccount(t.Context(), kind); (err == nil) != (kind == "service") {
+			t.Errorf("kind %s: %v", kind, err)
+		}
+	}
+}

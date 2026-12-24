@@ -121,17 +121,19 @@ func (rfc3339Validator) ValidateString(_ context.Context, req validator.StringRe
 	}
 }
 
-// configured returns the provider's client; nil before the provider is
+// configured returns the Cloud client; nil before the provider is
 // configured.
 func configured(data any, diags *diag.Diagnostics) *client.Client {
 	if data == nil {
 		return nil
 	}
-	c, ok := data.(*client.Client)
+	c, ok := data.(apiClients)
 	if !ok {
-		diags.AddError("Unexpected provider data", fmt.Sprintf("%T is not the Excubio client", data))
+		diags.AddError("Unexpected provider data", fmt.Sprintf("Expected Excubio clients, got %T", data))
+	} else if c.cloud == nil {
+		diags.AddError("Missing Cloud configuration", "Set endpoint and token for Cloud resources and data sources.")
 	}
-	return c
+	return c.cloud
 }
 
 // apiError adds an error of the API with its message.
